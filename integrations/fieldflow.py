@@ -24,6 +24,7 @@ def _is_row_key(s: str) -> bool:
     """Return True if *s* looks like a database row-ID, not a project code."""
     return bool(s) and bool(_ROW_KEY_RE.match(s))
 
+from database.keywords import number_variants
 from database.queries import get_all_projects, insert_project, update_project
 
 DEFAULT_URL = "https://swpxgkbyeavjatjngkfz.supabase.co/functions/v1/treetime-projects"
@@ -158,7 +159,10 @@ def sync_projects(
             display_name = f"{project_number} — {title}" if title else project_number
             # Always seed the project number as a keyword so window titles
             # containing it (e.g. "2026-03_E-002514_...") auto-match.
-            keyword = _merge_keywords(rp.get("keyword") or "", project_number)
+            # Also seed the bare number ("P-2607" -> "2607"): documents are
+            # often titled "2607 Arboricultural Impact..." without the prefix.
+            keyword = _merge_keywords(rp.get("keyword") or "", project_number,
+                                      ", ".join(number_variants(project_number)))
         else:
             # No readable code — use title only; fall back to UUID if truly empty
             display_name = title or project_number

@@ -11,7 +11,12 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QRectF, Signal, QDate
 from PySide6.QtGui import QPainter, QColor, QFont, QPen
 
+from database.keywords import find_best_project
 from ui.styles import color_for_process, IDLE_COLOR, OFFLINE_COLOR, get_theme
+from ui.timeline.auto_assign import (
+    plan_auto_assign, plan_tidy,
+    DEFAULT_IDLE_CREDIT_MAX_S, DEFAULT_INTERRUPTION_MAX_S,
+)
 from ui.timeline.timeline_model import TimelineModel
 
 
@@ -80,13 +85,7 @@ class _KeywordMatchCache:
         if self._projects is None:
             from database.queries import get_all_projects
             self._projects = get_all_projects(conn)
-        search_text = f"{process} {title}".lower()
-        best, best_score = None, 0
-        for p in self._projects:
-            for kw in p.keyword_list():
-                if kw in search_text and len(kw) > best_score:
-                    best_score = len(kw)
-                    best = p
+        best = find_best_project(self._projects, f"{process} {title}")
         self._cache[key] = best
         return best
 
@@ -381,33 +380,32 @@ class TimeEntriesColumn(QWidget):
         for seg in self._model.project_segments:
             y1 = self._time_to_y(seg.start)
             y2 = self._time_to_y(seg.end)
-            h = max(SLOT_HEIGHT * 0.6, y2 - y1)
+            # True height: a block must cover exactly the time it represents,
+            # otherwise short entries overlap their neighbours and look like
+            # one broken pile.  Keep a few pixels so tiny ones stay visible.
+            h = max(4.0, y2 - y1)
 
             color = QColor(seg.project.color)
             x, w = 6, self.width() - 12
 
             painter.setBrush(color)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(QRectF(x, y1 + 2, w, h - 4), 8, 8)
+            radius = min(8.0, (h - 1) / 2)
+            painter.drawRoundedRect(QRectF(x, y1 + 0.5, w, h - 1), radius, radius)
+
+            if h < 18:
+                continue  # too short for text; hover shows the details
 
             painter.setPen(QColor("white"))
             painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-            painter.drawText(QRectF(x + 12, y1 + 2, w - 75, h - 4),
+            painter.drawText(QRectF(x + 12, y1, w - 75, h),
                              Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                              seg.project.name)
 
-            dur = seg.end - seg.start
-            mins = round(dur.total_seconds() / 60)
-            if mins >= 60:
-                dur_text = f"{mins // 60}h {mins % 60}m"
-            elif mins >= 1:
-                dur_text = f"{mins} min"
-            else:
-                dur_text = "<1 min"
             painter.setFont(QFont("Segoe UI", 8))
-            painter.drawText(QRectF(x + w - 62, y1 + 2, 55, h - 4),
+            painter.drawText(QRectF(x + w - 62, y1, 55, h),
                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                             dur_text)
+                             _format_duration((seg.end - seg.start).total_seconds()))
 
         # Now line
         day = self._model.current_day or date.today()
@@ -419,18 +417,33 @@ class TimeEntriesColumn(QWidget):
 
         painter.end()
 
+    def _segment_at(self, y):
+        slots = self._slots()
+        if not slots:
+            return None
+        click_secs = (y / SLOT_HEIGHT) * self._zoom_minutes * 60
+        click_time = slots[0] + timedelta(seconds=click_secs)
+        for seg in self._model.project_segments:
+            if seg.start <= click_time <= seg.end:
+                return seg
+        return None
+
+    def mouseMoveEvent(self, event):
+        seg = self._segment_at(event.position().y())
+        if seg:
+            self.setToolTip(
+                f"{seg.project.name}\n"
+                f"{seg.start:%H:%M} – {seg.end:%H:%M}  "
+                f"({_format_duration((seg.end - seg.start).total_seconds())})"
+                + (f"\n{seg.note}" if seg.note else ""))
+        else:
+            self.setToolTip("")
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            slots = self._slots()
-            if not slots:
-                return
-            first = slots[0]
-            click_secs = (event.position().y() / SLOT_HEIGHT) * self._zoom_minutes * 60
-            click_time = first + timedelta(seconds=click_secs)
-            for seg in self._model.project_segments:
-                if seg.start <= click_time <= seg.end:
-                    self.entry_clicked.emit(seg.entry_id)
-                    return
+            seg = self._segment_at(event.position().y())
+            if seg:
+                self.entry_clicked.emit(seg.entry_id)
 
 
 # ── Projects Sidebar ────────────────────────────────────────────────
@@ -575,6 +588,12 @@ class TimelineWidget(QWidget):
         self._auto_btn.setToolTip("Apply keyword rules to assign unmatched activities")
         self._auto_btn.clicked.connect(self._auto_assign)
 
+        self._tidy_btn = QPushButton("Tidy")
+        self._tidy_btn.setToolTip(
+            "Merge fragmented entries for the same project and remove\n"
+            "leftover fragments under a minute (for the day shown)")
+        self._tidy_btn.clicked.connect(self._tidy_entries)
+
         zoom_label = QLabel("Zoom:")
         self._zoom_combo = QComboBox()
         self._zoom_combo.addItems(["5 min", "10 min", "15 min", "30 min", "60 min"])
@@ -588,10 +607,16 @@ class TimelineWidget(QWidget):
         tb_layout.addWidget(self._today_btn)
         tb_layout.addSpacing(12)
         tb_layout.addWidget(self._auto_btn)
+        tb_layout.addWidget(self._tidy_btn)
 
         # Reconciliation summary: captured vs assigned vs unassigned
         self._summary_label = QLabel()
         self._summary_label.setTextFormat(Qt.TextFormat.RichText)
+        # Let the summary clip on a narrow window instead of forcing the
+        # whole app wider than its default size.
+        self._summary_label.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                          QSizePolicy.Policy.Preferred)
+        self._summary_label.setMinimumWidth(0)
         tb_layout.addSpacing(16)
         tb_layout.addWidget(self._summary_label)
 
@@ -682,7 +707,7 @@ class TimelineWidget(QWidget):
         s = self._model.day_summary()
         # Only flag unassigned time once there's enough to matter
         unassigned_color = t.danger if s["unassigned_s"] >= 900 else t.text_muted
-        self._summary_label.setText(
+        text = (
             f"<span style='color:{t.text_muted}'>"
             f"Active {_format_duration(s['active_s'])}"
             f" &nbsp;•&nbsp; Assigned {_format_duration(s['assigned_s'])}"
@@ -690,6 +715,16 @@ class TimelineWidget(QWidget):
             f"<span style='color:{unassigned_color}'>"
             f"Unassigned {_format_duration(s['unassigned_s'])}</span>"
         )
+        if s["idle_s"] >= 60:
+            text += (f"<span style='color:{t.text_muted}'>"
+                     f" &nbsp;•&nbsp; Idle {_format_duration(s['idle_s'])}</span>")
+        self._summary_label.setText(text)
+        self._summary_label.setToolTip(
+            "Active: time with keyboard/mouse input\n"
+            "Assigned: time covered by entries\n"
+            "Unassigned: active time not in any entry\n"
+            "Idle: no-input time not in any entry (e.g. reading). Auto-assign\n"
+            "credits idle time when a project window was in front.")
 
     def reload(self):
         self._model.reload()
@@ -730,13 +765,7 @@ class TimelineWidget(QWidget):
                                     "No activities or no projects with keywords to match.")
             return
 
-        # Build keyword → project mapping
-        keyword_map = []
-        for p in projects:
-            for kw in p.keyword_list():
-                keyword_map.append((kw, p))
-
-        if not keyword_map:
+        if not any(p.keyword_list() for p in projects):
             QMessageBox.information(self, "Auto-assign",
                 "No projects have keywords set.\n\n"
                 "Go to Projects tab, edit a project, and add keywords like:\n"
@@ -744,63 +773,13 @@ class TimelineWidget(QWidget):
                 "These will be matched against your window titles.")
             return
 
-        # Tolerances: brief interruptions (a quick window switch, a short
-        # unmatched activity) shouldn't split a work block, and fragments
-        # too short to be meaningful shouldn't become entries at all.
-        GAP_TOLERANCE_S = 180
-        MIN_ENTRY_S = 60
+        idle_credit_s, interruption_s = self._assign_settings()
+        plan = plan_auto_assign(segments, projects, existing_entries,
+                                idle_credit_max_s=idle_credit_s,
+                                interruption_max_s=interruption_s)
 
-        # 1. Collect matched intervals in chronological order
-        matched = []  # (start, end, project)
-        for seg in segments:
-            if seg.idle or seg.offline:
-                continue
-            search = f"{seg.process} {seg.title}".lower()
-            match = None
-            best_score = 0
-            for kw, proj in keyword_map:
-                if kw in search:
-                    score = len(kw)
-                    if score > best_score:
-                        best_score = score
-                        match = proj
-            if match:
-                matched.append((seg.start, seg.end, match))
-
-        # 2. Merge consecutive same-project intervals separated by short gaps
-        blocks = []  # [start, end, project]
-        for start, end, proj in matched:
-            if (blocks
-                    and blocks[-1][2].id == proj.id
-                    and (start - blocks[-1][1]).total_seconds() <= GAP_TOLERANCE_S):
-                blocks[-1][1] = max(blocks[-1][1], end)
-            else:
-                blocks.append([start, end, proj])
-
-        # 3. Subtract existing time entries so re-running auto-assign never
-        #    creates overlapping (double-counted) entries
-        def _subtract(start, end):
-            pieces = [(start, end)]
-            for entry in existing_entries:
-                remaining = []
-                for s, e in pieces:
-                    if entry.end_time <= s or entry.start_time >= e:
-                        remaining.append((s, e))
-                        continue
-                    if s < entry.start_time:
-                        remaining.append((s, entry.start_time))
-                    if entry.end_time < e:
-                        remaining.append((entry.end_time, e))
-                pieces = remaining
-            return pieces
-
-        # 4. Create entries for pieces long enough to matter
-        assigned_count = 0
-        for start, end, proj in blocks:
-            for s, e in _subtract(start, end):
-                if (e - s).total_seconds() >= MIN_ENTRY_S:
-                    insert_time_entry(self._conn, proj.id, s, e)
-                    assigned_count += 1
+        for project, start, end in plan.entries:
+            insert_time_entry(self._conn, project.id, start, end)
 
         # Reload
         self._model.reload()
@@ -808,12 +787,86 @@ class TimelineWidget(QWidget):
         _match_cache.invalidate()
         self._refresh()
 
-        if assigned_count > 0:
-            QMessageBox.information(self, "Auto-assign",
-                                    f"Created {assigned_count} time entries from keyword rules.")
+        lines = []
+        if plan.entries:
+            lines.append(f"Created {len(plan.entries)} time entries from keyword rules.")
+            if plan.idle_credited_s >= 60:
+                lines.append(
+                    f"Included {_format_duration(plan.idle_credited_s)} of "
+                    f"reading/thinking time (no input, project window in front).")
         else:
-            QMessageBox.information(self, "Auto-assign",
-                                    "No new matches found. All matching activities are already assigned.")
+            lines.append("No new matches found. All matching activities are already assigned.")
+
+        unmatched = plan.top_unmatched()
+        if unmatched and unmatched[0][1] >= 60:
+            lines.append("")
+            lines.append("Time in windows that matched no project "
+                         "(add a keyword to a project to catch these):")
+            for label, secs in unmatched:
+                if secs >= 60:
+                    lines.append(f"  \u2022 {_format_duration(secs)}  {label}")
+
+        QMessageBox.information(self, "Auto-assign", "\n".join(lines))
+
+    def _assign_settings(self):
+        """(idle_credit_max_s, interruption_max_s) from settings."""
+        from database.queries import get_setting
+
+        def _int(key, default):
+            try:
+                return max(0, int(get_setting(self._conn, key, str(default))))
+            except ValueError:
+                return default
+
+        return (_int("idle_credit_max_s", DEFAULT_IDLE_CREDIT_MAX_S),
+                _int("interruption_max_s", DEFAULT_INTERRUPTION_MAX_S))
+
+    def _tidy_entries(self):
+        """Merge fragmented same-project entries and drop sub-minute leftovers
+        for the loaded day."""
+        from database.queries import (
+            get_time_entries_for_day, update_time_entry, delete_time_entry,
+        )
+
+        day = self._model.current_day or date.today()
+        entries = get_time_entries_for_day(self._conn, day)
+        _, interruption_s = self._assign_settings()
+        offline_spans = [(s.start, s.end) for s in self._model.activity_segments
+                         if s.offline]
+        plan = plan_tidy(entries, offline_spans, interruption_max_s=interruption_s)
+
+        if plan.is_empty:
+            QMessageBox.information(self, "Tidy entries",
+                                    "Nothing to tidy \u2014 entries are already clean.")
+            return
+
+        by_id = {e.id: e for e in entries}
+        parts = []
+        if plan.merged_groups:
+            merged_away = sum(1 for i in plan.delete_ids if i in by_id) - plan.dropped_tiny
+            parts.append(f"merge {merged_away + plan.merged_groups} entries into "
+                         f"{plan.merged_groups}")
+        if plan.dropped_tiny:
+            parts.append(f"remove {plan.dropped_tiny} under 1 minute")
+        reply = QMessageBox.question(
+            self, "Tidy entries",
+            f"This will {' and '.join(parts)}.\n\n"
+            f"Gaps of up to {interruption_s // 60} min between entries for the "
+            f"same project are filled in. A daily backup of your data is kept.\n\n"
+            f"Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        for keep_id, start, end, note in plan.updates:
+            e = by_id[keep_id]
+            update_time_entry(self._conn, keep_id, e.project_id, start, end, note)
+        for entry_id in plan.delete_ids:
+            delete_time_entry(self._conn, entry_id)
+
+        self._model.reload()
+        self._refresh()
 
     def _on_assign_from_memory(self, start, end, activities):
         from ui.timeline.assignment_dialog import AssignmentDialog

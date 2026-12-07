@@ -13,3 +13,7 @@ dev = [
     "pytest>=7.0",
     "pyinstaller>=6.0",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

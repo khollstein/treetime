@@ -47,6 +47,9 @@ DEFAULT_SETTINGS = {
     "idle_threshold_s": "300",
     "theme": "dark",
     "capture_titles": "full",  # "full" or "process_only"
+    # Auto-assign tuning (seconds)
+    "idle_credit_max_s": "1800",   # reading time credited per idle stretch
+    "interruption_max_s": "600",   # unmatched windows bridged within a block
 }
 
 

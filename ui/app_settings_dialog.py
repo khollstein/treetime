@@ -83,6 +83,38 @@ class AppSettingsDialog(QDialog):
         poll_help.setStyleSheet("font-size: 10px; color: #888;")
         form.addRow("", poll_help)
 
+        # ── Auto-assign tuning ───────────────────────────────────────
+        self._idle_credit_spin = QSpinBox()
+        self._idle_credit_spin.setRange(0, 240)
+        self._idle_credit_spin.setSuffix(" minutes")
+        self._idle_credit_spin.setToolTip(
+            "When you stop typing but a project's window stays in front\n"
+            "(reading a report, thinking), auto-assign counts up to this\n"
+            "much of it as project time. 0 = never count idle time."
+        )
+        credit_s = int(get_setting(conn, "idle_credit_max_s", "1800"))
+        self._idle_credit_spin.setValue(max(0, credit_s // 60))
+        form.addRow("Count reading time up to:", self._idle_credit_spin)
+
+        self._interrupt_spin = QSpinBox()
+        self._interrupt_spin.setRange(0, 120)
+        self._interrupt_spin.setSuffix(" minutes")
+        self._interrupt_spin.setToolTip(
+            "Time spent in other windows (Claude, File Explorer, another\n"
+            "tab) shorter than this does not end a project block when you\n"
+            "return to the same project."
+        )
+        interrupt_s = int(get_setting(conn, "interruption_max_s", "600"))
+        self._interrupt_spin.setValue(max(0, interrupt_s // 60))
+        form.addRow("Bridge interruptions up to:", self._interrupt_spin)
+
+        assign_help = QLabel(
+            "Used by Auto-assign and Tidy on the Timeline.\n"
+            "These apply immediately; no restart needed."
+        )
+        assign_help.setStyleSheet("font-size: 10px; color: #888;")
+        form.addRow("", assign_help)
+
         layout.addLayout(form)
 
         # Buttons
@@ -105,5 +137,9 @@ class AppSettingsDialog(QDialog):
         poll_ms = self._poll_spin.value() * 1000
         set_setting(self._conn, "idle_threshold_s", str(idle_s))
         set_setting(self._conn, "poll_interval_ms", str(poll_ms))
+        set_setting(self._conn, "idle_credit_max_s",
+                    str(self._idle_credit_spin.value() * 60))
+        set_setting(self._conn, "interruption_max_s",
+                    str(self._interrupt_spin.value() * 60))
         self.settings_changed.emit()
         self.accept()

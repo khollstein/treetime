@@ -162,22 +162,8 @@ def get_project_by_id(conn: sqlite3.Connection, project_id: int) -> Optional[Pro
 def match_project_by_keywords(conn: sqlite3.Connection,
                               process: str, title: str) -> Optional[Project]:
     """Find the best matching project based on keywords in process/title."""
-    projects = get_all_projects(conn)
-    search_text = f"{process} {title}".lower()
-
-    best_match = None
-    best_score = 0
-
-    for p in projects:
-        keywords = p.keyword_list()
-        if not keywords:
-            continue
-        score = sum(1 for kw in keywords if kw in search_text)
-        if score > best_score:
-            best_score = score
-            best_match = p
-
-    return best_match
+    from database.keywords import find_best_project
+    return find_best_project(get_all_projects(conn), f"{process} {title}")
 
 
 # ── Time Entries ────────────────────────────────────────────────────

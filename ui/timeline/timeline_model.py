@@ -137,10 +137,22 @@ class TimelineModel:
                 if lo < hi:
                     covered_s += (hi - lo).total_seconds()
 
+        # Idle (no input, not locked/asleep) time that no entry covers
+        idle_u = _union([[s.start, s.end] for s in self._activity_segments
+                         if s.idle and not s.offline and s.end > s.start])
+        idle_s = 0.0
+        for s, e in idle_u:
+            idle_s += (e - s).total_seconds()
+            for es, ee in entries_u:
+                lo, hi = max(s, es), min(e, ee)
+                if lo < hi:
+                    idle_s -= (hi - lo).total_seconds()
+
         return {
             "active_s": active_s,
             "assigned_s": assigned_s,
             "unassigned_s": max(0.0, active_s - covered_s),
+            "idle_s": max(0.0, idle_s),
         }
 
     def get_activities_in_range(self, start: datetime, end: datetime) -> dict[str, float]:
