@@ -68,6 +68,9 @@ DEFAULT_SETTINGS = {
     "idle_threshold_s": "300",
     "theme": "dark",
     "capture_titles": "full",  # "full" or "process_only"
+    # Reading/thinking time (no input, project window in front) that
+    # auto-assign credits per idle stretch.
+    "idle_credit_max_s": "1800",
 
     # Block continuity — how forgiving auto-assign is about interruptions.
     "continuity_gap_s": "300",     # bridge unmatched/idle stretches up to 5 min

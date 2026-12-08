@@ -11,8 +11,9 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QRectF, Signal, QDate
 from PySide6.QtGui import QPainter, QColor, QFont, QPen
 
-from core.blocks import BlockOptions, build_blocks
+from core.blocks import BlockOptions, build_blocks, summarize_unmatched
 from core.matching import ProjectMatcher
+from core.tidy import plan_tidy
 from ui.styles import color_for_process, IDLE_COLOR, OFFLINE_COLOR, get_theme
 from ui.timeline.timeline_model import TimelineModel
 
@@ -21,9 +22,10 @@ SLOT_HEIGHT = 48
 
 
 def _format_duration(seconds: float) -> str:
-    seconds = int(seconds)
-    hours, rem = divmod(seconds, 3600)
-    minutes = rem // 60
+    total_minutes = round(seconds / 60)
+    if total_minutes == 0:
+        return "<1m" if seconds > 0 else "0m"
+    hours, minutes = divmod(total_minutes, 60)
     if hours > 0 and minutes > 0:
         return f"{hours}h {minutes}m"
     if hours > 0:
@@ -372,28 +374,32 @@ class TimeEntriesColumn(QWidget):
         for seg in self._model.project_segments:
             y1 = self._time_to_y(seg.start)
             y2 = self._time_to_y(seg.end)
-            h = max(SLOT_HEIGHT * 0.6, y2 - y1)
+            # True height: a block must cover exactly the time it represents,
+            # otherwise short entries overlap their neighbours and look like
+            # one broken pile.  Keep a few pixels so tiny ones stay visible.
+            h = max(4.0, y2 - y1)
 
             color = QColor(seg.project.color)
             x, w = 6, self.width() - 12
 
             painter.setBrush(color)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(QRectF(x, y1 + 2, w, h - 4), 8, 8)
+            radius = min(8.0, (h - 1) / 2)
+            painter.drawRoundedRect(QRectF(x, y1 + 0.5, w, h - 1), radius, radius)
+
+            if h < 18:
+                continue  # too short for text; hover shows the details
 
             painter.setPen(QColor("white"))
             painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-            painter.drawText(QRectF(x + 12, y1 + 2, w - 75, h - 4),
+            painter.drawText(QRectF(x + 12, y1, w - 75, h),
                              Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                              seg.project.name)
 
-            dur = seg.end - seg.start
-            mins = int(dur.total_seconds() / 60)
-            dur_text = f"{mins // 60}h {mins % 60}m" if mins >= 60 else f"{mins} min"
             painter.setFont(QFont("Segoe UI", 8))
-            painter.drawText(QRectF(x + w - 62, y1 + 2, 55, h - 4),
+            painter.drawText(QRectF(x + w - 62, y1, 55, h),
                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                             dur_text)
+                             _format_duration((seg.end - seg.start).total_seconds()))
 
         # Now line
         day = self._model.current_day or date.today()
@@ -405,18 +411,33 @@ class TimeEntriesColumn(QWidget):
 
         painter.end()
 
+    def _segment_at(self, y):
+        slots = self._slots()
+        if not slots:
+            return None
+        click_secs = (y / SLOT_HEIGHT) * self._zoom_minutes * 60
+        click_time = slots[0] + timedelta(seconds=click_secs)
+        for seg in self._model.project_segments:
+            if seg.start <= click_time <= seg.end:
+                return seg
+        return None
+
+    def mouseMoveEvent(self, event):
+        seg = self._segment_at(event.position().y())
+        if seg:
+            self.setToolTip(
+                f"{seg.project.name}\n"
+                f"{seg.start:%H:%M} – {seg.end:%H:%M}  "
+                f"({_format_duration((seg.end - seg.start).total_seconds())})"
+                + (f"\n{seg.note}" if seg.note else ""))
+        else:
+            self.setToolTip("")
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            slots = self._slots()
-            if not slots:
-                return
-            first = slots[0]
-            click_secs = (event.position().y() / SLOT_HEIGHT) * self._zoom_minutes * 60
-            click_time = first + timedelta(seconds=click_secs)
-            for seg in self._model.project_segments:
-                if seg.start <= click_time <= seg.end:
-                    self.entry_clicked.emit(seg.entry_id)
-                    return
+            seg = self._segment_at(event.position().y())
+            if seg:
+                self.entry_clicked.emit(seg.entry_id)
 
 
 # ── Projects Sidebar ────────────────────────────────────────────────
@@ -467,11 +488,14 @@ class ProjectsSidebar(QWidget):
 
         def _draw_project_row(p, y_pos):
             mins = project_times.get(p.id, 0)
+            total_min = round(mins)
             h_text = ""
-            if mins >= 60:
-                h_text = f"{int(mins // 60)}h {int(mins % 60)}m"
+            if total_min >= 60:
+                h_text = f"{total_min // 60}h {total_min % 60}m"
+            elif total_min >= 1:
+                h_text = f"{total_min} min"
             elif mins > 0:
-                h_text = f"{int(mins)} min"
+                h_text = "<1 min"
 
             painter.setBrush(QColor(p.color))
             painter.setPen(Qt.PenStyle.NoPen)
@@ -561,6 +585,12 @@ class TimelineWidget(QWidget):
         )
         self._auto_btn.clicked.connect(self._auto_assign)
 
+        self._tidy_btn = QPushButton("Tidy")
+        self._tidy_btn.setToolTip(
+            "Merge fragmented entries for the same project and remove\n"
+            "leftover fragments under a minute (for the day shown)")
+        self._tidy_btn.clicked.connect(self._tidy_entries)
+
         zoom_label = QLabel("Zoom:")
         self._zoom_combo = QComboBox()
         self._zoom_combo.addItems(["5 min", "10 min", "15 min", "30 min", "60 min"])
@@ -574,6 +604,19 @@ class TimelineWidget(QWidget):
         tb_layout.addWidget(self._today_btn)
         tb_layout.addSpacing(12)
         tb_layout.addWidget(self._auto_btn)
+        tb_layout.addWidget(self._tidy_btn)
+
+        # Reconciliation summary: captured vs assigned vs unassigned
+        self._summary_label = QLabel()
+        self._summary_label.setTextFormat(Qt.TextFormat.RichText)
+        # Let the summary clip on a narrow window instead of forcing the
+        # whole app wider than its default size.
+        self._summary_label.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                          QSizePolicy.Policy.Preferred)
+        self._summary_label.setMinimumWidth(0)
+        tb_layout.addSpacing(16)
+        tb_layout.addWidget(self._summary_label)
+
         tb_layout.addStretch()
         tb_layout.addWidget(zoom_label)
         tb_layout.addWidget(self._zoom_combo)
@@ -654,6 +697,31 @@ class TimelineWidget(QWidget):
         self._time_entries.updateGeometry()
         self._time_entries.update()
         self._projects_sidebar.update()
+        self._update_summary()
+
+    def _update_summary(self):
+        t = get_theme()
+        s = self._model.day_summary()
+        # Only flag unassigned time once there's enough to matter
+        unassigned_color = t.danger if s["unassigned_s"] >= 900 else t.text_muted
+        text = (
+            f"<span style='color:{t.text_muted}'>"
+            f"Active {_format_duration(s['active_s'])}"
+            f" &nbsp;•&nbsp; Assigned {_format_duration(s['assigned_s'])}"
+            f" &nbsp;•&nbsp; </span>"
+            f"<span style='color:{unassigned_color}'>"
+            f"Unassigned {_format_duration(s['unassigned_s'])}</span>"
+        )
+        if s["idle_s"] >= 60:
+            text += (f"<span style='color:{t.text_muted}'>"
+                     f" &nbsp;•&nbsp; Idle {_format_duration(s['idle_s'])}</span>")
+        self._summary_label.setText(text)
+        self._summary_label.setToolTip(
+            "Active: time with keyboard/mouse input\n"
+            "Assigned: time covered by entries\n"
+            "Unassigned: active time not in any entry\n"
+            "Idle: no-input time not in any entry (e.g. reading). Auto-assign\n"
+            "credits idle time when a project window was in front.")
 
     def reload(self):
         self._model.reload()
@@ -690,9 +758,9 @@ class TimelineWidget(QWidget):
     def _auto_assign(self):
         """Apply keyword rules to the day's activity.
 
-        Blocks survive short interruptions — see core/blocks.py — so an hour
-        on a job stays one entry instead of a dozen fragments with the gaps
-        thrown away.
+        Blocks survive short interruptions and reading time — see
+        core/blocks.py — so an hour on a job stays one entry instead of a
+        dozen fragments with the gaps thrown away.
         """
         from database.queries import (
             get_all_projects, insert_time_entry, get_time_entries_for_day,
@@ -720,6 +788,7 @@ class TimelineWidget(QWidget):
                    for e in get_time_entries_for_day(self._conn, day)]
         options = BlockOptions.from_settings(self._conn)
         result = build_blocks(segments, matcher, options, covered)
+        unmatched = summarize_unmatched(segments, matcher, covered)
 
         for block in result.blocks:
             insert_time_entry(self._conn, block.project.id, block.start, block.end)
@@ -730,23 +799,87 @@ class TimelineWidget(QWidget):
         _match_cache.invalidate()
         self._refresh()
 
-        if not result.blocks:
-            QMessageBox.information(self, "Auto-assign",
-                                    "No new matches found. All matching activities "
-                                    "are already assigned.")
+        if result.blocks:
+            message = (f"Created {len(result.blocks)} time "
+                       f"{'entry' if len(result.blocks) == 1 else 'entries'} "
+                       f"({_format_duration(result.total_s)}) from keyword rules.")
+            if result.bridged_count:
+                message += (
+                    f"\n\nKept {result.bridged_count} short "
+                    f"{'interruption' if result.bridged_count == 1 else 'interruptions'} "
+                    f"({_format_duration(result.bridged_s)}) inside their blocks "
+                    f"rather than dropping them."
+                )
+            if result.idle_credited_s >= 60:
+                message += (
+                    f"\n\nIncluded {_format_duration(result.idle_credited_s)} of "
+                    f"reading/thinking time (no input, project window in front)."
+                )
+        else:
+            message = ("No new matches found. All matching activities "
+                       "are already assigned.")
+
+        # Tell the user which windows matched nothing, so they know which
+        # project to add a keyword to.
+        top = sorted(((t, label) for label, t in unmatched.items() if t >= 60),
+                     reverse=True)[:5]
+        if top:
+            message += ("\n\nTime in windows that matched no project "
+                        "(add a keyword to a project to catch these):")
+            for secs, label in top:
+                message += f"\n  \u2022 {_format_duration(secs)}  {label}"
+
+        QMessageBox.information(self, "Auto-assign", message)
+
+    def _tidy_entries(self):
+        """Merge fragmented same-project entries and drop sub-minute leftovers
+        for the loaded day."""
+        from database.queries import (
+            get_time_entries_for_day, update_time_entry, delete_time_entry,
+        )
+
+        day = self._model.current_day or date.today()
+        entries = get_time_entries_for_day(self._conn, day)
+        options = BlockOptions.from_settings(self._conn)
+        offline_spans = [(s.start, s.end) for s in self._model.activity_segments
+                         if s.offline]
+        plan = plan_tidy(entries, offline_spans, gap_s=options.gap_s,
+                         min_entry_s=options.min_block_s)
+
+        if plan.is_empty:
+            QMessageBox.information(self, "Tidy entries",
+                                    "Nothing to tidy \u2014 entries are already clean.")
             return
 
-        message = (f"Created {len(result.blocks)} time "
-                   f"{'entry' if len(result.blocks) == 1 else 'entries'} "
-                   f"({_format_duration(result.total_s)}) from keyword rules.")
-        if result.bridged_count:
-            message += (
-                f"\n\nKept {result.bridged_count} short "
-                f"{'interruption' if result.bridged_count == 1 else 'interruptions'} "
-                f"({_format_duration(result.bridged_s)}) inside their blocks "
-                f"rather than dropping them."
-            )
-        QMessageBox.information(self, "Auto-assign", message)
+        by_id = {e.id: e for e in entries}
+        parts = []
+        if plan.merged_groups:
+            merged_away = sum(1 for i in plan.delete_ids if i in by_id) - plan.dropped_tiny
+            parts.append(f"merge {merged_away + plan.merged_groups} entries into "
+                         f"{plan.merged_groups}")
+        if plan.dropped_tiny:
+            parts.append(f"remove {plan.dropped_tiny} under "
+                         f"{max(1, options.min_block_s // 60)} minute"
+                         f"{'s' if options.min_block_s >= 120 else ''}")
+        reply = QMessageBox.question(
+            self, "Tidy entries",
+            f"This will {' and '.join(parts)}.\n\n"
+            f"Gaps of up to {max(1, options.gap_s // 60)} min between entries for the "
+            f"same project are filled in. A daily backup of your data is kept.\n\n"
+            f"Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        for keep_id, start, end, note in plan.updates:
+            e = by_id[keep_id]
+            update_time_entry(self._conn, keep_id, e.project_id, start, end, note)
+        for entry_id in plan.delete_ids:
+            delete_time_entry(self._conn, entry_id)
+
+        self._model.reload()
+        self._refresh()
 
     def _on_assign_from_memory(self, start, end, activities):
         from ui.timeline.assignment_dialog import AssignmentDialog

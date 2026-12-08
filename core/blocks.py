@@ -13,8 +13,11 @@ genuine switch to another job, or the computer going to sleep ends a block.
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Iterable, Optional
+
+# Reading time credited per idle stretch when the setting is absent.
+DEFAULT_IDLE_CREDIT_S = 1800
 
 # Run kinds
 MATCH = "match"      # recognised as a project
@@ -35,6 +38,11 @@ class BlockOptions:
     short_switch_s: int = 60
     # Blocks shorter than this are not worth an entry.
     min_block_s: int = 60
+    # Reading/thinking time: when the user stops typing but a project's window
+    # stays in front, up to this much of the idle stretch counts as that
+    # project instead of being a gap.  0 (the library default) treats idle as
+    # a plain gap; the app turns it on through the idle_credit_max_s setting.
+    idle_credit_s: int = 0
 
     @classmethod
     def from_settings(cls, conn) -> "BlockOptions":
@@ -51,6 +59,7 @@ class BlockOptions:
             gap_s=_int("continuity_gap_s", cls.gap_s),
             short_switch_s=_int("continuity_switch_s", cls.short_switch_s),
             min_block_s=_int("min_block_s", cls.min_block_s),
+            idle_credit_s=_int("idle_credit_max_s", DEFAULT_IDLE_CREDIT_S),
         )
 
 
@@ -88,15 +97,20 @@ class BuildResult:
     blocks: list = field(default_factory=list)
     bridged_s: float = 0.0
     bridged_count: int = 0
+    idle_credited_s: float = 0.0   # reading time counted as project time
 
     @property
     def total_s(self) -> float:
         return sum(b.duration_s for b in self.blocks)
 
 
-def _segments_to_runs(segments, matcher) -> list[_Run]:
-    """Label each activity segment and merge neighbours that agree."""
+def _segments_to_runs(segments, matcher, idle_credit_s: int = 0):
+    """Label each activity segment and merge neighbours that agree.
+
+    Returns ``(runs, idle_credited_s)``.
+    """
     runs: list[_Run] = []
+    credited = 0.0
 
     def _append(start, end, kind, project=None):
         if runs:
@@ -123,7 +137,17 @@ def _segments_to_runs(segments, matcher) -> list[_Run]:
             _append(seg.start, seg.end, HARD)
             continue
         if getattr(seg, "idle", False):
-            _append(seg.start, seg.end, GAP)
+            # Reading or thinking with a project window in front: credit the
+            # first part of the stretch to that project, the rest is a gap.
+            project = (matcher.match(seg.process, seg.title)
+                       if matcher and idle_credit_s > 0 else None)
+            if project is not None:
+                credit_end = min(seg.end, seg.start + timedelta(seconds=idle_credit_s))
+                _append(seg.start, credit_end, MATCH, project)
+                credited += (credit_end - seg.start).total_seconds()
+                _append(credit_end, seg.end, GAP)
+            else:
+                _append(seg.start, seg.end, GAP)
             continue
 
         project = matcher.match(seg.process, seg.title) if matcher else None
@@ -132,7 +156,7 @@ def _segments_to_runs(segments, matcher) -> list[_Run]:
         else:
             _append(seg.start, seg.end, MATCH, project)
 
-    return runs
+    return runs, credited
 
 
 def _absorb_interruptions(runs: list[_Run], options: BlockOptions) -> list[_Run]:
@@ -229,7 +253,8 @@ def build_blocks(segments: Iterable, matcher,
     if not segments or matcher is None or matcher.is_empty:
         return BuildResult()
 
-    runs = _absorb_interruptions(_segments_to_runs(segments, matcher), options)
+    runs, idle_credited_s = _segments_to_runs(segments, matcher, options.idle_credit_s)
+    runs = _absorb_interruptions(runs, options)
 
     blocks: list[Block] = []
     for run in runs:
@@ -257,4 +282,45 @@ def build_blocks(segments: Iterable, matcher,
         blocks=blocks,
         bridged_s=sum(b.bridged_s for b in blocks),
         bridged_count=sum(b.bridged_count for b in blocks),
+        idle_credited_s=idle_credited_s,
     )
+
+
+def _uncovered(start, end, covered):
+    """Pieces of [start, end) not inside any (cov_start, cov_end)."""
+    pieces = [(start, end)]
+    for cov_start, cov_end in covered:
+        nxt = []
+        for a, b in pieces:
+            if cov_end <= a or cov_start >= b:
+                nxt.append((a, b))
+                continue
+            if a < cov_start:
+                nxt.append((a, cov_start))
+            if cov_end < b:
+                nxt.append((cov_end, b))
+        pieces = nxt
+    return pieces
+
+
+def summarize_unmatched(segments: Iterable, matcher,
+                        covered: Optional[Iterable] = None) -> dict:
+    """Seconds spent in active windows that matched no project, by window.
+
+    Time that already has an entry is ignored.  Idle and offline time is not
+    "unmatched" — nothing was being done in it.  Lets the user see which
+    windows to add a keyword for.
+    """
+    covered = list(covered or [])
+    totals: dict = {}
+    for seg in segments:
+        if seg.end <= seg.start or getattr(seg, "offline", False) \
+                or getattr(seg, "idle", False):
+            continue
+        if matcher is not None and matcher.match(seg.process, seg.title) is not None:
+            continue
+        text = (seg.title or "").strip() or (seg.process or "").replace(".exe", "")
+        label = text if len(text) <= 70 else text[:67] + "..."
+        for a, b in _uncovered(seg.start, seg.end, covered):
+            totals[label] = totals.get(label, 0.0) + (b - a).total_seconds()
+    return totals

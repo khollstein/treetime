@@ -137,6 +137,17 @@ class AppSettingsDialog(QDialog):
         )
         block_form.addRow("Ignore blocks under:", self._min_block_spin)
 
+        self._idle_credit_spin = QSpinBox()
+        self._idle_credit_spin.setRange(0, 240)
+        self._idle_credit_spin.setSuffix(" minutes")
+        self._idle_credit_spin.setValue(self._minutes("idle_credit_max_s", 1800))
+        self._idle_credit_spin.setToolTip(
+            "When you stop typing but a project's window stays in front\n"
+            "(reading a report, thinking), auto-assign counts up to this\n"
+            "much of that stretch as project time. 0 = never count idle time."
+        )
+        block_form.addRow("Count reading time up to:", self._idle_credit_spin)
+
         layout.addLayout(block_form)
 
         # Buttons
@@ -172,5 +183,7 @@ class AppSettingsDialog(QDialog):
         set_setting(self._conn, "continuity_gap_s", str(self._gap_spin.value() * 60))
         set_setting(self._conn, "continuity_switch_s", str(self._switch_spin.value()))
         set_setting(self._conn, "min_block_s", str(self._min_block_spin.value() * 60))
+        set_setting(self._conn, "idle_credit_max_s",
+                    str(self._idle_credit_spin.value() * 60))
         self.settings_changed.emit()
         self.accept()

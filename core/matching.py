@@ -111,3 +111,17 @@ class ProjectMatcher:
     def match(self, process: str, title: str):
         """Return the best-matching project for a captured window."""
         return self.match_text(f"{process or ''} {title or ''}")
+
+
+_PREFIXED_NUMBER_RE = re.compile(r"[A-Za-z]+[-_ ]?([0-9]{4,})")
+
+
+def number_variants(project_number: str) -> list[str]:
+    """Extra keywords derived from a project number.
+
+    ``"P-2607"`` -> ``["2607"]`` so a document titled "2607 Arboricultural
+    Impact Assessment Report" (no prefix) still matches.  Only digit runs of
+    4+ are used, to keep the bare number specific enough.
+    """
+    m = _PREFIXED_NUMBER_RE.fullmatch((project_number or "").strip())
+    return [m.group(1)] if m else []
