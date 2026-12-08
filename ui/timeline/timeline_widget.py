@@ -11,12 +11,10 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QRectF, Signal, QDate
 from PySide6.QtGui import QPainter, QColor, QFont, QPen
 
-from database.keywords import find_best_project
+from core.blocks import BlockOptions, build_blocks, summarize_unmatched
+from core.matching import ProjectMatcher
+from core.tidy import plan_tidy
 from ui.styles import color_for_process, IDLE_COLOR, OFFLINE_COLOR, get_theme
-from ui.timeline.auto_assign import (
-    plan_auto_assign, plan_tidy,
-    DEFAULT_IDLE_CREDIT_MAX_S, DEFAULT_INTERRUPTION_MAX_S,
-)
 from ui.timeline.timeline_model import TimelineModel
 
 
@@ -68,26 +66,22 @@ def _get_time_slots(model, zoom_minutes):
 
 
 class _KeywordMatchCache:
-    """Cache keyword matches to avoid DB queries in paintEvent."""
+    """Holds a ProjectMatcher so paintEvent never touches the database."""
 
     def __init__(self):
-        self._cache = {}
-        self._projects = None
+        self._matcher = None
 
     def invalidate(self):
-        self._cache.clear()
-        self._projects = None
+        self._matcher = None
+
+    def matcher(self, conn):
+        if self._matcher is None:
+            from database.queries import get_all_projects
+            self._matcher = ProjectMatcher(get_all_projects(conn))
+        return self._matcher
 
     def find_match(self, conn, process, title):
-        key = (process, title)
-        if key in self._cache:
-            return self._cache[key]
-        if self._projects is None:
-            from database.queries import get_all_projects
-            self._projects = get_all_projects(conn)
-        best = find_best_project(self._projects, f"{process} {title}")
-        self._cache[key] = best
-        return best
+        return self.matcher(conn).match(process, title)
 
 _match_cache = _KeywordMatchCache()
 
@@ -585,7 +579,10 @@ class TimelineWidget(QWidget):
         # Auto-assign button
         self._auto_btn = QPushButton("Auto-assign rules")
         self._auto_btn.setObjectName("primary")
-        self._auto_btn.setToolTip("Apply keyword rules to assign unmatched activities")
+        self._auto_btn.setToolTip(
+            "Apply keyword rules to unassigned activity. Short window switches\n"
+            "and brief idle time stay inside the block they interrupt."
+        )
         self._auto_btn.clicked.connect(self._auto_assign)
 
         self._tidy_btn = QPushButton("Tidy")
@@ -730,6 +727,16 @@ class TimelineWidget(QWidget):
         self._model.reload()
         self._refresh()
 
+    def refresh_projects(self):
+        """Reload after projects may have changed (edited, or synced).
+
+        Keyword and project-number matching is cached, so it has to be
+        thrown away when the projects behind it move.
+        """
+        self._model.invalidate_project_cache()
+        _match_cache.invalidate()
+        self.reload()
+
     def _on_date_changed(self, qdate):
         self._load_date(date(qdate.year(), qdate.month(), qdate.day()))
 
@@ -749,15 +756,18 @@ class TimelineWidget(QWidget):
         self._time_entries.set_zoom(zoom)
 
     def _auto_assign(self):
-        """Apply keyword rules: find all unassigned activity segments, match
-        against project keywords, and create time entries automatically."""
+        """Apply keyword rules to the day's activity.
+
+        Blocks survive short interruptions and reading time — see
+        core/blocks.py — so an hour on a job stays one entry instead of a
+        dozen fragments with the gaps thrown away.
+        """
         from database.queries import (
             get_all_projects, insert_time_entry, get_time_entries_for_day,
         )
 
         day = self._model.current_day or date.today()
         segments = self._model.activity_segments
-        existing_entries = get_time_entries_for_day(self._conn, day)
         projects = get_all_projects(self._conn)
 
         if not segments or not projects:
@@ -765,21 +775,23 @@ class TimelineWidget(QWidget):
                                     "No activities or no projects with keywords to match.")
             return
 
-        if not any(p.keyword_list() for p in projects):
+        matcher = ProjectMatcher(projects)
+        if matcher.is_empty:
             QMessageBox.information(self, "Auto-assign",
-                "No projects have keywords set.\n\n"
+                "No projects have keywords or a project number set.\n\n"
                 "Go to Projects tab, edit a project, and add keywords like:\n"
                 "  QGIS, council, tree 71\n\n"
                 "These will be matched against your window titles.")
             return
 
-        idle_credit_s, interruption_s = self._assign_settings()
-        plan = plan_auto_assign(segments, projects, existing_entries,
-                                idle_credit_max_s=idle_credit_s,
-                                interruption_max_s=interruption_s)
+        covered = [(e.start_time, e.end_time)
+                   for e in get_time_entries_for_day(self._conn, day)]
+        options = BlockOptions.from_settings(self._conn)
+        result = build_blocks(segments, matcher, options, covered)
+        unmatched = summarize_unmatched(segments, matcher, covered)
 
-        for project, start, end in plan.entries:
-            insert_time_entry(self._conn, project.id, start, end)
+        for block in result.blocks:
+            insert_time_entry(self._conn, block.project.id, block.start, block.end)
 
         # Reload
         self._model.reload()
@@ -787,39 +799,37 @@ class TimelineWidget(QWidget):
         _match_cache.invalidate()
         self._refresh()
 
-        lines = []
-        if plan.entries:
-            lines.append(f"Created {len(plan.entries)} time entries from keyword rules.")
-            if plan.idle_credited_s >= 60:
-                lines.append(
-                    f"Included {_format_duration(plan.idle_credited_s)} of "
-                    f"reading/thinking time (no input, project window in front).")
+        if result.blocks:
+            message = (f"Created {len(result.blocks)} time "
+                       f"{'entry' if len(result.blocks) == 1 else 'entries'} "
+                       f"({_format_duration(result.total_s)}) from keyword rules.")
+            if result.bridged_count:
+                message += (
+                    f"\n\nKept {result.bridged_count} short "
+                    f"{'interruption' if result.bridged_count == 1 else 'interruptions'} "
+                    f"({_format_duration(result.bridged_s)}) inside their blocks "
+                    f"rather than dropping them."
+                )
+            if result.idle_credited_s >= 60:
+                message += (
+                    f"\n\nIncluded {_format_duration(result.idle_credited_s)} of "
+                    f"reading/thinking time (no input, project window in front)."
+                )
         else:
-            lines.append("No new matches found. All matching activities are already assigned.")
+            message = ("No new matches found. All matching activities "
+                       "are already assigned.")
 
-        unmatched = plan.top_unmatched()
-        if unmatched and unmatched[0][1] >= 60:
-            lines.append("")
-            lines.append("Time in windows that matched no project "
-                         "(add a keyword to a project to catch these):")
-            for label, secs in unmatched:
-                if secs >= 60:
-                    lines.append(f"  \u2022 {_format_duration(secs)}  {label}")
+        # Tell the user which windows matched nothing, so they know which
+        # project to add a keyword to.
+        top = sorted(((t, label) for label, t in unmatched.items() if t >= 60),
+                     reverse=True)[:5]
+        if top:
+            message += ("\n\nTime in windows that matched no project "
+                        "(add a keyword to a project to catch these):")
+            for secs, label in top:
+                message += f"\n  \u2022 {_format_duration(secs)}  {label}"
 
-        QMessageBox.information(self, "Auto-assign", "\n".join(lines))
-
-    def _assign_settings(self):
-        """(idle_credit_max_s, interruption_max_s) from settings."""
-        from database.queries import get_setting
-
-        def _int(key, default):
-            try:
-                return max(0, int(get_setting(self._conn, key, str(default))))
-            except ValueError:
-                return default
-
-        return (_int("idle_credit_max_s", DEFAULT_IDLE_CREDIT_MAX_S),
-                _int("interruption_max_s", DEFAULT_INTERRUPTION_MAX_S))
+        QMessageBox.information(self, "Auto-assign", message)
 
     def _tidy_entries(self):
         """Merge fragmented same-project entries and drop sub-minute leftovers
@@ -830,10 +840,11 @@ class TimelineWidget(QWidget):
 
         day = self._model.current_day or date.today()
         entries = get_time_entries_for_day(self._conn, day)
-        _, interruption_s = self._assign_settings()
+        options = BlockOptions.from_settings(self._conn)
         offline_spans = [(s.start, s.end) for s in self._model.activity_segments
                          if s.offline]
-        plan = plan_tidy(entries, offline_spans, interruption_max_s=interruption_s)
+        plan = plan_tidy(entries, offline_spans, gap_s=options.gap_s,
+                         min_entry_s=options.min_block_s)
 
         if plan.is_empty:
             QMessageBox.information(self, "Tidy entries",
@@ -847,11 +858,13 @@ class TimelineWidget(QWidget):
             parts.append(f"merge {merged_away + plan.merged_groups} entries into "
                          f"{plan.merged_groups}")
         if plan.dropped_tiny:
-            parts.append(f"remove {plan.dropped_tiny} under 1 minute")
+            parts.append(f"remove {plan.dropped_tiny} under "
+                         f"{max(1, options.min_block_s // 60)} minute"
+                         f"{'s' if options.min_block_s >= 120 else ''}")
         reply = QMessageBox.question(
             self, "Tidy entries",
             f"This will {' and '.join(parts)}.\n\n"
-            f"Gaps of up to {interruption_s // 60} min between entries for the "
+            f"Gaps of up to {max(1, options.gap_s // 60)} min between entries for the "
             f"same project are filled in. A daily backup of your data is kept.\n\n"
             f"Continue?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,

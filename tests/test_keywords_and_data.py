@@ -1,10 +1,9 @@
-"""Keyword helpers, FieldFlow keyword merging, day summary, daily backup."""
+"""FieldFlow keyword merging, day summary, daily backup."""
 
 import os
 import sqlite3
 from datetime import datetime, timedelta
 
-from database.keywords import find_best_project, keyword_in_text, number_variants
 from database.models import Project
 from integrations.fieldflow import _merge_keywords
 from ui.timeline.timeline_model import ActivitySegment, ProjectSegment, TimelineModel
@@ -13,27 +12,6 @@ from ui.timeline.timeline_model import ActivitySegment, ProjectSegment, Timeline
 def proj(pid, keywords):
     return Project(id=pid, name=f"P{pid}", client="", color="#fff", keywords=keywords,
                    billable=True, archived=False, created_at=datetime(2026, 1, 1))
-
-
-def test_number_variants():
-    assert number_variants("P-2607") == ["2607"]
-    assert number_variants("E-002514") == ["002514"]
-    assert number_variants("DOE-2704") == ["2704"]
-    assert number_variants("ARB-01") == []          # too short to be specific
-    assert number_variants("2607") == []            # nothing to derive
-    assert number_variants("") == []
-
-
-def test_keyword_in_text():
-    assert keyword_in_text("2607", "2607 arboricultural")
-    assert not keyword_in_text("2607", "12607 arboricultural")
-    assert keyword_in_text("qgis", "project - qgis 3.34")      # plain substring
-    assert not keyword_in_text("", "anything")
-
-
-def test_longest_keyword_wins_everywhere():
-    a, b = proj(1, "2607"), proj(2, "2607 arboricultural impact")
-    assert find_best_project([a, b], "2607 Arboricultural Impact Assessment").id == 2
 
 
 def test_sync_keywords_merge_without_duplicates_and_keep_user_keywords():
